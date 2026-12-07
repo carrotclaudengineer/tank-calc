@@ -1,0 +1,3 @@
+#include <winuser.h>
+101 RCDATA "scheme.png"
+1 24 "manifest.xml"
