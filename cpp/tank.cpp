@@ -11,7 +11,7 @@ using namespace Gdiplus;
 
 #define IDR_SCHEME 101
 
-enum { ID_T = 1001, ID_M0, ID_P0, ID_L, ID_F, ID_R, ID_OIL, ID_LPG, ID_CALC, ID_CLEAR };
+enum { ID_T = 1001, ID_M0, ID_P0, ID_LC, ID_L, ID_F, ID_R, ID_OIL, ID_LPG, ID_CALC, ID_CLEAR };
 
 // ---------- Оформление ----------
 static const Color C_BG      (255, 241, 245, 249);
@@ -27,7 +27,7 @@ static const Color C_ACCENT_L(255, 219, 234, 254);
 static const Color C_ERROR   (255, 220,  38,  38);
 static const COLORREF CR_TEXT = RGB(15, 23, 42);
 
-static const int CLIENT_W = 1000, CLIENT_H = 763;
+static const int CLIENT_W = 1000, CLIENT_H = 825;
 static double g_scale = 1.0;
 static int S(double v) { return (int)(v * g_scale + 0.5); }
 static REAL F(double v) { return (REAL)(v * g_scale); }
@@ -43,18 +43,19 @@ static Field g_fields[] = {
     { ID_T,  L"Масса тары",                 L"T",  0, 0, nullptr },
     { ID_M0, L"Количество осей",            L"m0", 0, 1, nullptr },
     { ID_P0, L"Осевая нагрузка",            L"P0", 0, 2, nullptr },
+    { ID_LC, L"Длина по осям сцепления",    L"Lc", 0, 3, nullptr },
     { ID_L,  L"Длина цилиндрической части", L"L",  1, 0, nullptr },
     { ID_F,  L"Высота днища",               L"F",  1, 1, nullptr },
     { ID_R,  L"Радиус котла",               L"R",  1, 2, nullptr },
 };
 static const int NFIELDS = sizeof(g_fields) / sizeof(g_fields[0]);
 
-static const int CARD_Y = 92, CARD_H = 250;
+static const int CARD_Y = 92, CARD_H = 312;
 static const int CARD_X[3] = { 20, 340, 660 };
 static const int CARD_W[3] = { 300, 300, 320 };
 
 static int g_cargo = 0;               // 0 – не выбран, 1 – нефть, 2 – СУГ
-static std::wstring g_result = L"—";
+static std::wstring g_result = L"—", g_volume = L"—", g_qpn = L"—";
 static std::wstring g_error;
 static HWND g_focused = nullptr;
 static HWND hOil, hLpg, hCalc, hClear;
@@ -146,16 +147,24 @@ static void PaintWindow(HDC dc)
                                          : L"Выберите тип груза";
     Text(g, params, cx, CARD_Y + 92, 13, FontStyleRegular, C_MUTED);
 
-    // Результат
-    FillRound(g, Color(255, 248, 250, 252), &C_BORDER, cx, CARD_Y + 118, cw, 64, 8);
-    Text(g, L"Грузоподъёмность, P", cx + 12, CARD_Y + 124, 12, FontStyleRegular, C_MUTED);
-    if (g_error.empty())
-        Text(g, g_result.c_str(), cx + 12, CARD_Y + 142, 24, FontStyleBold, g_result == L"—" ? C_MUTED : C_ACCENT);
-    else
-        Text(g, g_error.c_str(), cx + 12, CARD_Y + 148, 14, FontStyleBold, C_ERROR);
+    // Результат: V, P, q_пн
+    FillRound(g, Color(255, 248, 250, 252), &C_BORDER, cx, CARD_Y + 118, cw, 124, 8);
+    if (g_error.empty()) {
+        const wchar_t* names[3] = { L"Объём котла V, м³", L"Грузоподъёмность P, т", L"Погонная нагрузка qпн, т/м" };
+        const std::wstring* vals[3] = { &g_volume, &g_result, &g_qpn };
+        for (int i = 0; i < 3; ++i) {
+            double y = CARD_Y + 126 + i * 38;
+            Text(g, names[i], cx + 12, y + 7, 12, FontStyleRegular, C_MUTED);
+            bool empty = (*vals[i] == L"—");
+            Text(g, vals[i]->c_str(), cx + 12, y, i == 1 ? 20 : 17, FontStyleBold,
+                 empty ? C_MUTED : (i == 1 ? C_ACCENT : C_TEXT), cw - 24, StringAlignmentFar);
+        }
+    } else {
+        Text(g, g_error.c_str(), cx + 12, CARD_Y + 166, 14, FontStyleBold, C_ERROR, cw - 24, StringAlignmentCenter);
+    }
 
     // Схема
-    int sy = 352;
+    int sy = 414;
     FillRound(g, C_CARD, &C_BORDER, 20, sy, 960, 391, 10);
     Text(g, L"Схема вагона-цистерны", 40, sy + 16, 16, FontStyleBold, C_TEXT);
     if (g_scheme) {
@@ -238,18 +247,22 @@ static void Calculate(HWND wnd)
         if (!ReadNumber(g_fields[i].hwnd, v[i])) { g_error = L"Заполните все поля числами"; break; }
         if (v[i] < 0) { g_error = L"Значения не могут быть < 0"; break; }
     }
+    if (g_error.empty() && v[3] <= 0) g_error = L"Длина Lc должна быть больше 0";
     if (g_error.empty() && g_cargo == 0) g_error = L"Выберите тип груза";
 
     if (g_error.empty()) {
-        double T = v[0], m0 = v[1], P0 = v[2], L = v[3], f = v[4], R = v[5];
+        double T = v[0], m0 = v[1], P0 = v[2], Lc = v[3], L = v[4], f = v[5], R = v[6];
         double K  = g_cargo == 1 ? 0.98 : 0.85;
         double ro = g_cargo == 1 ? 0.8  : 0.51;
-        double P1 = (4.0 / 3.0 * f + L) * 3.14159 * R * R * ro * K;  // по объёму котла
+        double V  = (4.0 / 3.0 * f + L) * 3.14159 * R * R;           // объём котла
+        double P1 = V * ro * K;                                      // по объёму котла
         double P2 = m0 * P0 - T;                                     // по нагрузке на оси
         double P  = P1 < P2 ? P1 : P2;
         wchar_t out[64];
-        swprintf(out, 64, L"%.3f", P);
-        g_result = out;
+        double q  = P / Lc;                                          // погонная нагрузка
+        swprintf(out, 64, L"%.3f", V); g_volume = out;
+        swprintf(out, 64, L"%.3f", P); g_result = out;
+        swprintf(out, 64, L"%.3f", q); g_qpn = out;
     }
     InvalidateRect(wnd, nullptr, FALSE);
 }
@@ -257,7 +270,7 @@ static void Calculate(HWND wnd)
 static void Clear(HWND wnd)
 {
     for (Field& f : g_fields) SetWindowTextW(f.hwnd, L"");
-    g_result = L"—";
+    g_result = g_volume = g_qpn = L"—";
     g_error.clear();
     InvalidateRect(wnd, nullptr, FALSE);
     SetFocus(g_fields[0].hwnd);
@@ -294,8 +307,8 @@ static LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         int cx = CARD_X[2] + 20, half = (CARD_W[2] - 40 - 8) / 2;
         hOil   = Child(wnd, L"BUTTON", L"Нефть", BS_OWNERDRAW | WS_TABSTOP, cx, CARD_Y + 48, half, 36, ID_OIL);
         hLpg   = Child(wnd, L"BUTTON", L"СУГ",   BS_OWNERDRAW | WS_TABSTOP, cx + half + 8, CARD_Y + 48, half, 36, ID_LPG);
-        hCalc  = Child(wnd, L"BUTTON", L"Рассчитать", BS_OWNERDRAW | WS_TABSTOP, cx, CARD_Y + 196, 172, 38, ID_CALC);
-        hClear = Child(wnd, L"BUTTON", L"Очистить",   BS_OWNERDRAW | WS_TABSTOP, cx + 180, CARD_Y + 196, CARD_W[2] - 40 - 180, 38, ID_CLEAR);
+        hCalc  = Child(wnd, L"BUTTON", L"Рассчитать", BS_OWNERDRAW | WS_TABSTOP, cx, CARD_Y + 258, 172, 38, ID_CALC);
+        hClear = Child(wnd, L"BUTTON", L"Очистить",   BS_OWNERDRAW | WS_TABSTOP, cx + 180, CARD_Y + 258, CARD_W[2] - 40 - 180, 38, ID_CLEAR);
         return 0;
     }
     case WM_COMMAND: {
